@@ -1,0 +1,16 @@
+Metadata-Version: 2.4
+Name: blobread
+Version: 0.1.0
+Summary: Best-effort extractor for opaque .blob files: JSON, plists, compressed streams, SQLite headers, and strings.
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+
+# blobread
+
+Best-effort extractor for opaque binary blob files.
+
+Usage:
+
+    blobread file.blob -o out
+
+It attempts to extract embedded JSON, Apple plists, compressed payloads, SQLite databases, and readable strings.

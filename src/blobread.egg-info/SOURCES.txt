@@ -1,0 +1,9 @@
+README.md
+pyproject.toml
+src/blobread/__init__.py
+src/blobread/cli.py
+src/blobread.egg-info/PKG-INFO
+src/blobread.egg-info/SOURCES.txt
+src/blobread.egg-info/dependency_links.txt
+src/blobread.egg-info/entry_points.txt
+src/blobread.egg-info/top_level.txt

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blobread"
+version = "0.1.0"
+description = "Best-effort extractor for opaque .blob files: JSON, plists, compressed streams, SQLite headers, and strings."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+blobread = "blobread.cli:main"
