@@ -33,7 +33,14 @@ KNOWN_ANCHORS: dict[str, str] = {
     "com.apple.lighthouse.IFTranscriptSELFIngestor":             "ingestor_IF_transcript",
 }
 
-# ── Type-pattern regexes ─────────────────────────────────────────────────────
+# ── Unix timestamp range constants (2020-01-01 .. 2030-01-01) ──────────────
+_TS_S_MIN  = 1_577_836_800       # 2020-01-01 00:00:00 UTC in seconds
+_TS_S_MAX  = 1_893_456_000       # 2030-01-01 00:00:00 UTC in seconds
+_TS_MS_MIN = _TS_S_MIN * 1_000   # same range in milliseconds
+_TS_MS_MAX = _TS_S_MAX * 1_000
+
+# Maximum bytes passed to protoc to prevent DoS on maliciously crafted inputs
+_PROTOC_MAX_BYTES = 1 * 1024 * 1024   # 1 MiB
 _RE_UUID       = re.compile(
     r'^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$', re.I
 )
@@ -83,9 +90,9 @@ def _infer_type(value: str) -> str | None:
         return "bundle_id"
     try:
         ts = int(value)
-        if 1_577_836_800 < ts < 1_893_456_000:
+        if _TS_S_MIN < ts < _TS_S_MAX:
             return "unix_timestamp_s"
-        if 1_577_836_800_000 < ts < 1_893_456_000_000:
+        if _TS_MS_MIN < ts < _TS_MS_MAX:
             return "unix_timestamp_ms"
     except (ValueError, TypeError):
         pass
@@ -111,9 +118,8 @@ def _protobuf_score(data: bytes) -> float:
     """
     valid = invalid = 0
     i = 0
-    while i < min(len(data), 256):
-        if i >= len(data):
-            break
+    limit = min(len(data), 256)
+    while i < limit:
         wire_type = data[i] & 0x07
         if wire_type not in (0, 1, 2, 5):
             invalid += 1
@@ -159,8 +165,11 @@ def _parse_proto_raw(text: str) -> dict:
 def _decode_protobuf(data: bytes) -> tuple[dict | None, str | None]:
     """
     Try `protoc --decode_raw`.
+    Input is truncated to _PROTOC_MAX_BYTES to prevent DoS on oversized blobs.
     Returns (parsed_dict, None) on success or (None, error_message).
     """
+    if len(data) > _PROTOC_MAX_BYTES:
+        data = data[:_PROTOC_MAX_BYTES]
     try:
         r = subprocess.run(
             ["protoc", "--decode_raw"],
@@ -394,7 +403,7 @@ def get_blob_tables(db_path: Path) -> dict[str, list[str]]:
     tables = [r[0] for r in cur.fetchall()]
     result: dict[str, list[str]] = {}
     for table in tables:
-        cur.execute(f"PRAGMA table_info({table})")
+        cur.execute(f'PRAGMA table_info("{table}")')
         cols      = cur.fetchall()
         blob_cols = [
             c[1] for c in cols
@@ -439,9 +448,9 @@ def extract_sqlite_blobs(
 
     for table, blob_cols in blob_tables.items():
         all_cols = [
-            c[1] for c in cur.execute(f"PRAGMA table_info({table})").fetchall()
+            c[1] for c in cur.execute(f'PRAGMA table_info("{table}")').fetchall()
         ]
-        for row in cur.execute(f"SELECT * FROM {table}").fetchall():
+        for row in cur.execute(f'SELECT * FROM "{table}"').fetchall():
             row_dict = dict(zip(all_cols, row))
             for col in blob_cols:
                 raw = row_dict.get(col)
