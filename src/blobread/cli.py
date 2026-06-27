@@ -8,14 +8,39 @@ import json
 import plistlib
 import re
 import sqlite3
+import subprocess
 import sys
 import zlib
+from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
 
 PRINTABLE = set(range(32, 127)) | {9, 10, 13}
+
+SQLITE_MAGIC = b"SQLite format 3\x00"
+
+# ── Known Apple telemetry anchor values (ground-truth seeds from schema_infer.py) ──
+KNOWN_ANCHORS: dict[str, str] = {
+    "25F80":                  "macOS_build_version",
+    "25F71":                  "macOS_build_version",
+    "MacBookPro18,4p":        "device_model_identifier",
+    "com.apple.lighthouse.IFTelemetrySELFIngestor":              "ingestor_IF_telemetry",
+    "com.apple.lighthouse.BiomeSELFIngestor":                    "ingestor_biome",
+    "com.apple.siri.GMSSELFIngestor":                            "ingestor_siri_gms",
+    "com.apple.proactive.AppleIntelligenceReportingSELFIngestor": "ingestor_apple_intelligence",
+    "com.apple.lighthouse.IFTranscriptSELFIngestor":             "ingestor_IF_transcript",
+}
+
+# ── Type-pattern regexes ─────────────────────────────────────────────────────
+_RE_UUID       = re.compile(
+    r'^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$', re.I
+)
+_RE_BUILD_STR  = re.compile(r'^\d{2}[A-Z]\d+$')
+_RE_DEVICE_MDL = re.compile(r'^Mac[A-Za-z]+\d+,\d+')
+_RE_TAXONOMY   = re.compile(r'^\d+(\.\d+)+$')
+_RE_BUNDLE_ID  = re.compile(r'^com\.\w+(\.\w+)+$')
 
 
 @dataclass
@@ -38,6 +63,424 @@ def write_text(path: Path, text: str) -> None:
 def write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SEMANTIC TYPE HELPERS  (from schema_infer.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _infer_type(value: str) -> str | None:
+    """Return a semantic type label for a string value, or None."""
+    if _RE_UUID.match(value):
+        return "uuid"
+    if _RE_BUILD_STR.match(value):
+        return "macos_build_string"
+    if _RE_DEVICE_MDL.match(value):
+        return "device_model"
+    if _RE_TAXONOMY.match(value) and len(value) < 40:
+        return "taxonomy_code"
+    if _RE_BUNDLE_ID.match(value):
+        return "bundle_id"
+    try:
+        ts = int(value)
+        if 1_577_836_800 < ts < 1_893_456_000:
+            return "unix_timestamp_s"
+        if 1_577_836_800_000 < ts < 1_893_456_000_000:
+            return "unix_timestamp_ms"
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _anchor_label(value: str) -> str | None:
+    """Return a known-anchor label if value matches any KNOWN_ANCHORS entry."""
+    for anchor, label in KNOWN_ANCHORS.items():
+        if anchor in value:
+            return label
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PROTOBUF HELPERS  (from schema_infer.py + oracle_schema.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _protobuf_score(data: bytes) -> float:
+    """
+    Heuristic: parse the first 256 bytes as a protobuf varint stream and
+    return the fraction of structurally valid wire-type tags.
+    """
+    valid = invalid = 0
+    i = 0
+    while i < min(len(data), 256):
+        if i >= len(data):
+            break
+        wire_type = data[i] & 0x07
+        if wire_type not in (0, 1, 2, 5):
+            invalid += 1
+            i += 1
+            continue
+        valid += 1
+        i += 1
+        if wire_type == 0:      # varint
+            while i < len(data) and (data[i] & 0x80):
+                i += 1
+            i += 1
+        elif wire_type == 1:    # 64-bit
+            i += 8
+        elif wire_type == 2:    # length-delimited
+            if i >= len(data):
+                break
+            length = data[i] & 0x7F
+            i += 1 + length
+        elif wire_type == 5:    # 32-bit
+            i += 4
+    total = valid + invalid
+    return valid / total if total else 0.0
+
+
+def _parse_proto_raw(text: str) -> dict:
+    """Parse `protoc --decode_raw` text output into {str(field_id): value}."""
+    result: dict = {}
+    for line in text.splitlines():
+        line = line.strip()
+        m = re.match(r'^(\d+)\s*:\s*(.+)$', line)
+        if m:
+            fid = int(m.group(1))
+            val = m.group(2).strip().strip('"')
+            if fid in result:
+                if not isinstance(result[fid], list):
+                    result[fid] = [result[fid]]
+                result[fid].append(val)
+            else:
+                result[fid] = val
+    return {str(k): v for k, v in result.items()}
+
+
+def _decode_protobuf(data: bytes) -> tuple[dict | None, str | None]:
+    """
+    Try `protoc --decode_raw`.
+    Returns (parsed_dict, None) on success or (None, error_message).
+    """
+    try:
+        r = subprocess.run(
+            ["protoc", "--decode_raw"],
+            input=data, capture_output=True, timeout=5,
+        )
+        if r.returncode == 0:
+            return _parse_proto_raw(r.stdout.decode(errors="replace")), None
+        return None, r.stderr.decode(errors="replace")[:200]
+    except FileNotFoundError:
+        return None, "protoc not found (install: brew install protobuf)"
+    except subprocess.TimeoutExpired:
+        return None, "protoc timed out"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FLATTEN HELPER  (from oracle_schema.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _flatten(obj: Any, prefix: str = "") -> dict:
+    """Recursively flatten nested dict/list into dotted-key → leaf-value pairs."""
+    result: dict = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            result.update(_flatten(v, key))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            result.update(_flatten(v, f"{prefix}[{i}]"))
+    else:
+        result[prefix] = obj
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TOP-LEVEL UNIFIED DECODER  (from schema_infer.py + oracle_schema.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _try_decompress(data: bytes) -> tuple[bytes, str | None]:
+    """
+    Attempt one layer of decompression.
+    Returns (payload, wrapper_name) or (data, None) if not compressed.
+    Supports gzip, bz2, zlib (3 headers), and zstd.
+    """
+    if data[:2] == b'\x1f\x8b':
+        try:
+            return gzip.decompress(data), "gzip"
+        except Exception:
+            pass
+    if data[:3] == b'BZh':
+        try:
+            return bz2.decompress(data), "bz2"
+        except Exception:
+            pass
+    for magic in (b'\x78\x9c', b'\x78\xda', b'\x78\x01'):
+        if data[:2] == magic:
+            try:
+                return zlib.decompress(data), "zlib"
+            except Exception:
+                pass
+    if data[:4] == b'\x28\xb5\x2f\xfd':
+        try:
+            import zstd  # type: ignore[import]
+            return zstd.decompress(data), "zstd"
+        except (ImportError, Exception):
+            pass
+    return data, None
+
+
+def decode_top_level(data: bytes) -> tuple[Any, str, float, str | None]:
+    """
+    Best-effort whole-blob decode with format detection and confidence scoring.
+
+    Probe order: decompress → bplist → xml_plist → JSON → protobuf.
+
+    Returns (decoded_obj, format_name, confidence_0_to_1, compression_wrapper).
+    decoded_obj is None when all format attempts fail.
+    """
+    decompressed, wrapper = _try_decompress(data)
+    d = decompressed
+
+    # binary plist
+    if d[:6] == b'bplist':
+        try:
+            return plistlib.loads(d), "bplist", 1.0, wrapper
+        except Exception:
+            pass
+
+    # XML plist (both <?xml and <plist openings)
+    if d[:5] == b'<?xml' or d[:6] == b'<plist':
+        try:
+            return plistlib.loads(d), "xml_plist", 1.0, wrapper
+        except Exception:
+            pass
+
+    # JSON
+    if d[:1] in (b'{', b'['):
+        try:
+            return json.loads(d), "json", 0.95, wrapper
+        except Exception:
+            pass
+
+    # Protobuf — score first, then try protoc
+    proto_score = _protobuf_score(d)
+    if proto_score > 0.6:
+        obj, err = _decode_protobuf(d)
+        if obj is not None:
+            return obj, "protobuf", proto_score, wrapper
+        # Report the detection even when protoc is absent
+        return None, "protobuf", proto_score, wrapper
+
+    return None, "unknown", 0.0, wrapper
+
+
+def decode_quality_score(decoded: Any, fmt: str) -> float:
+    """
+    Score 0–1 for how confident we are a decode is meaningful.
+    Combines printable-character ratio, Apple-telemetry fingerprints,
+    valid timestamps, structural depth, and bundle-ID presence.
+    """
+    if decoded is None:
+        return 0.0
+    text = json.dumps(decoded, default=str)
+    score = 0.0
+    printable = sum(1 for c in text if 32 <= ord(c) < 127)
+    score += 0.3 * (printable / max(len(text), 1))
+    for anchor in KNOWN_ANCHORS:
+        if anchor in text:
+            score += 0.15
+            break
+    if re.search(r'\b1[5-9]\d{8}\b', text):
+        score += 0.15
+    if isinstance(decoded, dict) and len(decoded) > 2:
+        score += 0.2
+    if re.search(r'com\.apple\.\w+', text):
+        score += 0.2
+    return min(score, 1.0)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FIELD SEMANTIC ANNOTATION  (from schema_infer.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def annotate_fields(decoded: Any) -> dict[str, Any]:
+    """
+    Walk a decoded object and return a map of field_path → annotation dict
+    containing the leaf value plus any inferred type or anchor label.
+    Only fields where at least one inference was made are included.
+    """
+    annotations: dict[str, Any] = {}
+    for key, val in _flatten(decoded).items():
+        v = str(val)
+        entry: dict[str, Any] = {"value": val}
+        typ    = _infer_type(v)
+        anchor = _anchor_label(v)
+        if typ:
+            entry["type"] = typ
+        if anchor:
+            entry["anchor"] = anchor
+        if len(entry) > 1:
+            annotations[key] = entry
+    return annotations
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SCHEMA INFERENCE ENGINE  (from schema_infer.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SchemaInferenceEngine:
+    """
+    Accumulates decoded blobs across files and builds a probabilistic
+    field-path → semantic-label mapping by counting anchor hits and type
+    pattern matches across all observations.
+    """
+
+    def __init__(self) -> None:
+        self.field_values: dict[str, list[str]]        = defaultdict(list)
+        self.anchor_hits:  dict[str, Counter]          = defaultdict(Counter)
+        self.type_hits:    dict[str, Counter]          = defaultdict(Counter)
+        self.blob_count:   int                         = 0
+
+    def ingest(self, decoded: Any) -> None:
+        """Feed one decoded blob into the engine."""
+        flat = _flatten(decoded)
+        self.blob_count += 1
+        for fid, val in flat.items():
+            v = str(val)
+            self.field_values[fid].append(v)
+            typ    = _infer_type(v)
+            anchor = _anchor_label(v)
+            if typ:
+                self.type_hits[fid][typ] += 1
+            if anchor:
+                self.anchor_hits[fid][anchor] += 1
+
+    def report(self) -> dict:
+        """Return a ranked inference table keyed by field path."""
+        results: dict = {}
+        for fid, vals in self.field_values.items():
+            n      = len(vals)
+            anchor = None
+            if self.anchor_hits[fid]:
+                top    = self.anchor_hits[fid].most_common(1)[0]
+                anchor = (top[0], top[1] / n)
+            types = self.type_hits[fid].most_common(3)
+            results[fid] = {
+                "n_observations": n,
+                "n_unique":       len(set(vals)),
+                "sample_values":  list(set(vals))[:5],
+                "anchor_label":   anchor,
+                "inferred_types": [(t, c / n) for t, c in types],
+                "always_present": n == self.blob_count,
+            }
+        return results
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SQLITE BLOB EXTRACTION  (from oracle_schema.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def get_blob_tables(db_path: Path) -> dict[str, list[str]]:
+    """
+    Return {table_name: [blob_column_names]} for every table in db_path
+    that contains BLOB or untyped columns.
+
+    Falls back to well-known column names (payload, data, content, …) when
+    no columns are declared with a blob-like type affinity.
+    """
+    conn = sqlite3.connect(str(db_path))
+    cur  = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    tables = [r[0] for r in cur.fetchall()]
+    result: dict[str, list[str]] = {}
+    for table in tables:
+        cur.execute(f"PRAGMA table_info({table})")
+        cols      = cur.fetchall()
+        blob_cols = [
+            c[1] for c in cols
+            if c[2].upper() in ("BLOB", "", "BINARY")
+            or any(tok in c[2].upper() for tok in ("BLOB", "BINARY", "DATA"))
+        ]
+        if not blob_cols:
+            known     = {"payload", "data", "content", "blob", "value", "rawData"}
+            all_names = {c[1] for c in cols}
+            blob_cols = [n for n in known if n in all_names]
+        if blob_cols:
+            result[table] = blob_cols
+    conn.close()
+    return result
+
+
+def extract_sqlite_blobs(
+    path: Path,
+    outdir: Path,
+    stem: str,
+    engine: SchemaInferenceEngine | None,
+) -> list[Finding]:
+    """
+    Open a SQLite database, find every blob column via get_blob_tables(),
+    decode each blob with decode_top_level(), write decoded JSON and
+    semantic annotations, and return a Finding per blob.
+    """
+    findings: list[Finding] = []
+    try:
+        blob_tables = get_blob_tables(path)
+    except Exception as e:
+        print(f"  [sqlite] could not open {path}: {e}", file=sys.stderr)
+        return findings
+
+    if not blob_tables:
+        print(f"  [sqlite] no blob columns found in {path}")
+        return findings
+
+    conn     = sqlite3.connect(str(path))
+    cur      = conn.cursor()
+    blob_idx = 0
+
+    for table, blob_cols in blob_tables.items():
+        all_cols = [
+            c[1] for c in cur.execute(f"PRAGMA table_info({table})").fetchall()
+        ]
+        for row in cur.execute(f"SELECT * FROM {table}").fetchall():
+            row_dict = dict(zip(all_cols, row))
+            for col in blob_cols:
+                raw = row_dict.get(col)
+                if not raw or not isinstance(raw, bytes) or len(raw) == 0:
+                    continue
+
+                decoded, fmt, conf, wrapper = decode_top_level(raw)
+                quality  = decode_quality_score(decoded, fmt)
+                out_stem = f"{stem}.{safe_name(table)}.{safe_name(col)}.{blob_idx:04d}"
+                note_parts = [f"fmt={fmt}", f"conf={conf:.2f}", f"quality={quality:.2f}"]
+                if wrapper:
+                    note_parts.append(f"wrapper={wrapper}")
+
+                if decoded is not None:
+                    out_path = outdir / f"{out_stem}.decoded.json"
+                    write_text(out_path, json.dumps(decoded, indent=2, default=str))
+                    ann = annotate_fields(decoded)
+                    if ann:
+                        ann_path = outdir / f"{out_stem}.annotations.json"
+                        write_text(ann_path, json.dumps(ann, indent=2, default=str))
+                        note_parts.append(f"annotations={len(ann)}")
+                    if engine is not None:
+                        engine.ingest(decoded)
+                    findings.append(
+                        Finding("sqlite_blob_decoded", blob_idx, str(out_path),
+                                "  ".join(note_parts))
+                    )
+                else:
+                    raw_path = outdir / f"{out_stem}.raw.bin"
+                    write_bytes(raw_path, raw)
+                    findings.append(
+                        Finding("sqlite_blob_raw", blob_idx, str(raw_path),
+                                "  ".join(note_parts))
+                    )
+
+                blob_idx += 1
+
+    conn.close()
+    return findings
 
 
 def extract_strings(data: bytes, min_len: int = 5) -> list[str]:
@@ -271,34 +714,79 @@ def find_sqlite_offsets(data: bytes, outdir: Path, stem: str) -> list[Finding]:
     return findings
 
 
-def inspect_one(path: Path, root_outdir: Path, min_string: int) -> dict[str, Any]:
-    data = path.read_bytes()
-    stem = safe_name(path.name)
+def inspect_one(
+    path: Path,
+    root_outdir: Path,
+    min_string: int,
+    engine: SchemaInferenceEngine | None = None,
+) -> dict[str, Any]:
+    data   = path.read_bytes()
+    stem   = safe_name(path.name)
     outdir = root_outdir / stem
     outdir.mkdir(parents=True, exist_ok=True)
 
     findings: list[Finding] = []
-    findings.extend(extract_json_payloads(data, outdir, stem))
-    findings.extend(extract_plists(data, outdir, stem))
-    findings.extend(extract_compressed(data, outdir, stem))
-    findings.extend(find_sqlite_offsets(data, outdir, stem))
 
-    strings = extract_strings(data, min_len=min_string)
+    # ── SQLite database: extract and decode every blob column directly ─────
+    is_sqlite = data[:len(SQLITE_MAGIC)] == SQLITE_MAGIC
+    if is_sqlite:
+        print(f"\n==> {path}  [SQLite database]")
+        findings.extend(extract_sqlite_blobs(path, outdir, stem, engine))
+    else:
+        # ── Whole-blob top-level decode (before sub-pattern scanning) ──────
+        decoded, fmt, conf, wrapper = decode_top_level(data)
+        quality = decode_quality_score(decoded, fmt)
+
+        if decoded is not None:
+            tl_path = outdir / f"{stem}.toplevel.{fmt}.json"
+            write_text(tl_path, json.dumps(decoded, indent=2, default=str))
+            note = f"fmt={fmt}  conf={conf:.2f}  quality={quality:.2f}"
+            if wrapper:
+                note += f"  wrapper={wrapper}"
+            findings.append(Finding(f"decoded_{fmt}", 0, str(tl_path), note))
+
+            # Write semantic field annotations alongside the decoded output
+            ann = annotate_fields(decoded)
+            if ann:
+                ann_path = outdir / f"{stem}.toplevel.annotations.json"
+                write_text(ann_path, json.dumps(ann, indent=2, default=str))
+                findings.append(
+                    Finding("semantic_annotations", 0, str(ann_path),
+                            f"annotated_fields={len(ann)}")
+                )
+
+            if engine is not None:
+                engine.ingest(decoded)
+        elif fmt != "unknown":
+            # Format detected but decode failed (e.g. protoc absent) — report it
+            findings.append(
+                Finding(f"detected_{fmt}", 0, str(path),
+                        f"conf={conf:.2f}  quality=0  decode_failed")
+            )
+
+        # ── Sub-pattern scanning (existing approach, always runs) ──────────
+        findings.extend(extract_json_payloads(data, outdir, stem))
+        findings.extend(extract_plists(data, outdir, stem))
+        findings.extend(extract_compressed(data, outdir, stem))
+        findings.extend(find_sqlite_offsets(data, outdir, stem))
+
+    strings      = extract_strings(data, min_len=min_string)
     strings_path = outdir / f"{stem}.strings.txt"
     write_text(strings_path, "\n".join(strings))
     findings.append(Finding("strings", 0, str(strings_path), f"strings={len(strings)}"))
 
     summary = {
-        "input": str(path),
+        "input":      str(path),
         "size_bytes": len(data),
-        "outdir": str(outdir),
-        "findings": [asdict(f) for f in findings],
+        "outdir":     str(outdir),
+        "findings":   [asdict(f) for f in findings],
     }
 
     summary_path = outdir / f"{stem}.summary.json"
     write_text(summary_path, json.dumps(summary, indent=2, ensure_ascii=False))
 
-    print(f"\n==> {path}")
+    if not is_sqlite:
+        print(f"\n==> {path}")
     print(f"size: {len(data):,} bytes")
     print(f"out:  {outdir}")
 
@@ -336,12 +824,38 @@ def expand_inputs(paths: list[Path], recursive: bool) -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="blobread",
-        description="Best-effort extractor for opaque blob/database files."
+        description=(
+            "Best-effort extractor for opaque binary blob and SQLite database files. "
+            "Decodes JSON, Apple plists (binary and XML), protobuf (via protoc), "
+            "compressed streams (gzip/bz2/zlib/zstd), embedded SQLite databases, "
+            "and emits semantic field annotations with optional cross-blob schema inference."
+        ),
     )
-    parser.add_argument("inputs", nargs="+", type=Path, help="Blob files, SST files, logs, or directories")
-    parser.add_argument("-o", "--out", type=Path, default=Path("blobread_out"), help="Output directory")
-    parser.add_argument("--min-string", type=int, default=5, help="Minimum printable string length")
-    parser.add_argument("-r", "--recursive", action="store_true", help="When an input is a directory, scan recursively")
+    parser.add_argument(
+        "inputs", nargs="+", type=Path,
+        help="Blob files, SQLite .db files, log files, or directories",
+    )
+    parser.add_argument(
+        "-o", "--out", type=Path, default=Path("blobread_out"),
+        help="Output directory (default: blobread_out)",
+    )
+    parser.add_argument(
+        "--min-string", type=int, default=5,
+        help="Minimum printable string length (default: 5)",
+    )
+    parser.add_argument(
+        "-r", "--recursive", action="store_true",
+        help="When an input is a directory, scan recursively",
+    )
+    parser.add_argument(
+        "--schema-infer", action="store_true",
+        help=(
+            "Accumulate all decoded blobs and emit inferred_schema.json — "
+            "a probabilistic field-path → semantic-label mapping built from "
+            "anchor hits, type patterns (UUID, timestamp, bundle ID …), "
+            "and Apple telemetry ground-truth seeds."
+        ),
+    )
     args = parser.parse_args(argv)
 
     files = expand_inputs(args.inputs, args.recursive)
@@ -351,13 +865,34 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
 
+    engine: SchemaInferenceEngine | None = (
+        SchemaInferenceEngine() if args.schema_infer else None
+    )
+
     all_summaries = []
     for p in files:
         try:
-            all_summaries.append(inspect_one(p, args.out, args.min_string))
+            all_summaries.append(inspect_one(p, args.out, args.min_string, engine))
         except Exception as e:
             print(f"\n==> {p}")
             print(f"error: {e}", file=sys.stderr)
+
+    # ── Emit cross-blob schema inference report ────────────────────────────
+    if engine is not None and engine.blob_count > 0:
+        report   = engine.report()
+        rep_path = args.out / "inferred_schema.json"
+        write_text(rep_path, json.dumps(report, indent=2, default=str))
+
+        print(f"\n=== INFERRED SCHEMA ({engine.blob_count} blobs) ===")
+        for fid, info in sorted(report.items()):
+            label = "???"
+            if info["anchor_label"]:
+                a, c  = info["anchor_label"]
+                label = f"{a} (conf={c:.0%})"
+            elif info["inferred_types"]:
+                label = ", ".join(f"{t}({c:.0%})" for t, c in info["inferred_types"])
+            print(f"  {str(fid):>40}: {label}")
+        print(f"  → {rep_path}")
 
     index_path = args.out / "blobread_index.json"
     write_text(index_path, json.dumps(all_summaries, indent=2, ensure_ascii=False))
