@@ -47,8 +47,10 @@ _TS_S_MAX  = 1_893_456_000       # 2030-01-01 00:00:00 UTC in seconds
 _TS_MS_MIN = _TS_S_MIN * 1_000   # same range in milliseconds
 _TS_MS_MAX = _TS_S_MAX * 1_000
 
-# Maximum bytes passed to protoc to prevent DoS on maliciously crafted inputs
+# Maximum bytes passed to the protobuf decoder to prevent DoS on oversized blobs
 _PROTOC_MAX_BYTES = 1 * 1024 * 1024   # 1 MiB
+# Maximum nesting depth for the recursive protobuf decoder
+_MAX_PROTOBUF_DEPTH = 10
 _RE_UUID       = re.compile(
     r'^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$', re.I
 )
@@ -172,23 +174,25 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("truncated varint")
 
 
-def _decode_protobuf_pure(data: bytes, depth: int = 0) -> dict:
+def _decode_protobuf_pure_full(data: bytes, depth: int) -> tuple[dict, int]:
     """
-    Pure-Python equivalent of ``protoc --decode_raw``.
+    Parse a binary protobuf message without any external tools.
 
-    Parses a binary protobuf message without any external tools and returns a
-    dict keyed by str(field_number).  Repeated fields are represented as lists.
-    Length-delimited payloads are recursively decoded as nested messages only
-    when the recursive parse *consumes all bytes* of the payload (i.e. the
-    payload is not just accidentally valid at the start); otherwise they are
-    decoded as UTF-8 strings (with errors="replace").  Recursion is capped at
-    depth 10 to guard against pathological inputs.
+    Returns ``(fields_dict, bytes_consumed)`` where *fields_dict* is keyed by
+    ``str(field_number)`` and *bytes_consumed* is the position at which parsing
+    stopped.  Callers that want to verify a complete parse should check that
+    ``bytes_consumed == len(data)``.
+
+    Repeated fields are represented as lists.  Length-delimited payloads are
+    recursively decoded as nested messages only when the recursive parse
+    *consumes all bytes* of the payload — partial matches fall back to a UTF-8
+    string (with errors="replace").  Recursion is capped at
+    ``_MAX_PROTOBUF_DEPTH`` to guard against pathological inputs.
     """
     result: dict = {}
     pos = 0
 
     while pos < len(data):
-        # Read field tag (field_number << 3 | wire_type)
         try:
             tag, pos = _read_varint(data, pos)
         except ValueError:
@@ -218,8 +222,8 @@ def _decode_protobuf_pure(data: bytes, depth: int = 0) -> dict:
                 raw = data[pos:pos + length]
                 pos += length
 
-                if depth < 10 and length > 0:
-                    # Accept as a nested message only if parsing consumes *all*
+                if depth < _MAX_PROTOBUF_DEPTH and length > 0:
+                    # Accept as nested message only if parsing consumes *all*
                     # bytes of the payload — partial matches are treated as
                     # plain text to avoid misinterpreting string data.
                     try:
@@ -254,80 +258,18 @@ def _decode_protobuf_pure(data: bytes, depth: int = 0) -> dict:
         else:
             result[fid] = value
 
-    return result
-
-
-def _decode_protobuf_pure_full(data: bytes, depth: int) -> tuple[dict, int]:
-    """
-    Internal helper: like _decode_protobuf_pure but also returns the number of
-    bytes consumed, so callers can verify the parse covered the whole payload.
-    """
-    result: dict = {}
-    pos = 0
-
-    while pos < len(data):
-        try:
-            tag, pos = _read_varint(data, pos)
-        except ValueError:
-            break
-
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-
-        if field_number == 0:
-            break
-
-        try:
-            if wire_type == 0:
-                raw_val, pos = _read_varint(data, pos)
-                value: Any = raw_val
-
-            elif wire_type == 1:
-                if pos + 8 > len(data):
-                    break
-                value = int.from_bytes(data[pos:pos + 8], "little")
-                pos += 8
-
-            elif wire_type == 2:
-                length, pos = _read_varint(data, pos)
-                if pos + length > len(data):
-                    break
-                raw = data[pos:pos + length]
-                pos += length
-
-                if depth < 10 and length > 0:
-                    try:
-                        nested, consumed = _decode_protobuf_pure_full(raw, depth + 1)
-                        if nested and consumed == length:
-                            value = nested
-                        else:
-                            value = raw.decode("utf-8", errors="replace")
-                    except Exception:
-                        value = raw.decode("utf-8", errors="replace")
-                else:
-                    value = raw.decode("utf-8", errors="replace")
-
-            elif wire_type == 5:
-                if pos + 4 > len(data):
-                    break
-                value = int.from_bytes(data[pos:pos + 4], "little")
-                pos += 4
-
-            else:
-                break
-
-        except (ValueError, IndexError):
-            break
-
-        fid = str(field_number)
-        if fid in result:
-            if not isinstance(result[fid], list):
-                result[fid] = [result[fid]]
-            result[fid].append(value)
-        else:
-            result[fid] = value
-
     return result, pos
+
+
+def _decode_protobuf_pure(data: bytes) -> dict:
+    """
+    Pure-Python equivalent of ``protoc --decode_raw``.
+
+    Thin wrapper around ``_decode_protobuf_pure_full`` that discards the
+    bytes-consumed counter and starts recursion at depth 0.
+    """
+    result, _ = _decode_protobuf_pure_full(data, 0)
+    return result
 
 
 def _parse_proto_raw(text: str) -> dict:
