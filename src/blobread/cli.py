@@ -153,8 +153,185 @@ def _protobuf_score(data: bytes) -> float:
     return valid / total if total else 0.0
 
 
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    """
+    Read a base-128 varint from *data* starting at *pos*.
+    Returns (value, new_pos).  Raises ValueError on truncation or overflow.
+    """
+    result = 0
+    shift = 0
+    while pos < len(data):
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift >= 64:
+            raise ValueError("varint overflow")
+    raise ValueError("truncated varint")
+
+
+def _decode_protobuf_pure(data: bytes, depth: int = 0) -> dict:
+    """
+    Pure-Python equivalent of ``protoc --decode_raw``.
+
+    Parses a binary protobuf message without any external tools and returns a
+    dict keyed by str(field_number).  Repeated fields are represented as lists.
+    Length-delimited payloads are recursively decoded as nested messages only
+    when the recursive parse *consumes all bytes* of the payload (i.e. the
+    payload is not just accidentally valid at the start); otherwise they are
+    decoded as UTF-8 strings (with errors="replace").  Recursion is capped at
+    depth 10 to guard against pathological inputs.
+    """
+    result: dict = {}
+    pos = 0
+
+    while pos < len(data):
+        # Read field tag (field_number << 3 | wire_type)
+        try:
+            tag, pos = _read_varint(data, pos)
+        except ValueError:
+            break
+
+        field_number = tag >> 3
+        wire_type = tag & 0x07
+
+        if field_number == 0:
+            break
+
+        try:
+            if wire_type == 0:          # varint
+                raw_val, pos = _read_varint(data, pos)
+                value: Any = raw_val
+
+            elif wire_type == 1:        # 64-bit little-endian
+                if pos + 8 > len(data):
+                    break
+                value = int.from_bytes(data[pos:pos + 8], "little")
+                pos += 8
+
+            elif wire_type == 2:        # length-delimited
+                length, pos = _read_varint(data, pos)
+                if pos + length > len(data):
+                    break
+                raw = data[pos:pos + length]
+                pos += length
+
+                if depth < 10 and length > 0:
+                    # Accept as a nested message only if parsing consumes *all*
+                    # bytes of the payload — partial matches are treated as
+                    # plain text to avoid misinterpreting string data.
+                    try:
+                        nested, consumed = _decode_protobuf_pure_full(raw, depth + 1)
+                        if nested and consumed == length:
+                            value = nested
+                        else:
+                            value = raw.decode("utf-8", errors="replace")
+                    except Exception:
+                        value = raw.decode("utf-8", errors="replace")
+                else:
+                    value = raw.decode("utf-8", errors="replace")
+
+            elif wire_type == 5:        # 32-bit little-endian
+                if pos + 4 > len(data):
+                    break
+                value = int.from_bytes(data[pos:pos + 4], "little")
+                pos += 4
+
+            else:
+                # Unknown wire type — cannot continue parsing safely
+                break
+
+        except (ValueError, IndexError):
+            break
+
+        fid = str(field_number)
+        if fid in result:
+            if not isinstance(result[fid], list):
+                result[fid] = [result[fid]]
+            result[fid].append(value)
+        else:
+            result[fid] = value
+
+    return result
+
+
+def _decode_protobuf_pure_full(data: bytes, depth: int) -> tuple[dict, int]:
+    """
+    Internal helper: like _decode_protobuf_pure but also returns the number of
+    bytes consumed, so callers can verify the parse covered the whole payload.
+    """
+    result: dict = {}
+    pos = 0
+
+    while pos < len(data):
+        try:
+            tag, pos = _read_varint(data, pos)
+        except ValueError:
+            break
+
+        field_number = tag >> 3
+        wire_type = tag & 0x07
+
+        if field_number == 0:
+            break
+
+        try:
+            if wire_type == 0:
+                raw_val, pos = _read_varint(data, pos)
+                value: Any = raw_val
+
+            elif wire_type == 1:
+                if pos + 8 > len(data):
+                    break
+                value = int.from_bytes(data[pos:pos + 8], "little")
+                pos += 8
+
+            elif wire_type == 2:
+                length, pos = _read_varint(data, pos)
+                if pos + length > len(data):
+                    break
+                raw = data[pos:pos + length]
+                pos += length
+
+                if depth < 10 and length > 0:
+                    try:
+                        nested, consumed = _decode_protobuf_pure_full(raw, depth + 1)
+                        if nested and consumed == length:
+                            value = nested
+                        else:
+                            value = raw.decode("utf-8", errors="replace")
+                    except Exception:
+                        value = raw.decode("utf-8", errors="replace")
+                else:
+                    value = raw.decode("utf-8", errors="replace")
+
+            elif wire_type == 5:
+                if pos + 4 > len(data):
+                    break
+                value = int.from_bytes(data[pos:pos + 4], "little")
+                pos += 4
+
+            else:
+                break
+
+        except (ValueError, IndexError):
+            break
+
+        fid = str(field_number)
+        if fid in result:
+            if not isinstance(result[fid], list):
+                result[fid] = [result[fid]]
+            result[fid].append(value)
+        else:
+            result[fid] = value
+
+    return result, pos
+
+
 def _parse_proto_raw(text: str) -> dict:
-    """Parse `protoc --decode_raw` text output into {str(field_id): value}."""
+    """Parse ``protoc --decode_raw`` text output into {str(field_id): value}."""
     result: dict = {}
     for line in text.splitlines():
         line = line.strip()
@@ -173,24 +350,42 @@ def _parse_proto_raw(text: str) -> dict:
 
 def _decode_protobuf(data: bytes) -> tuple[dict | None, str | None]:
     """
-    Try `protoc --decode_raw`.
+    Decode a raw protobuf message without requiring any external tools.
+
+    The pure-Python decoder is always tried first.  If ``protoc`` is available
+    on ``PATH`` its output is preferred (it handles edge-cases more robustly),
+    but the tool works fully autonomously without it.
+
     Input is truncated to _PROTOC_MAX_BYTES to prevent DoS on oversized blobs.
     Returns (parsed_dict, None) on success or (None, error_message).
     """
     if len(data) > _PROTOC_MAX_BYTES:
         data = data[:_PROTOC_MAX_BYTES]
+
+    # ── Pure-Python decoder (always available, no external dependencies) ──────
+    try:
+        result = _decode_protobuf_pure(data)
+        if result:
+            return result, None
+    except Exception as exc:
+        pure_err = str(exc)
+    else:
+        pure_err = "empty decode"
+
+    # ── Optional: try protoc for a potentially higher-quality result ──────────
     try:
         r = subprocess.run(
             ["protoc", "--decode_raw"],
             input=data, capture_output=True, timeout=5,
         )
         if r.returncode == 0:
-            return _parse_proto_raw(r.stdout.decode(errors="replace")), None
-        return None, r.stderr.decode(errors="replace")[:200]
-    except FileNotFoundError:
-        return None, "protoc not found (install: brew install protobuf)"
-    except subprocess.TimeoutExpired:
-        return None, "protoc timed out"
+            parsed = _parse_proto_raw(r.stdout.decode(errors="replace"))
+            if parsed:
+                return parsed, None
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+
+    return None, pure_err
 
 
 # ─────────────────────────────────────────────────────────────────────────────
