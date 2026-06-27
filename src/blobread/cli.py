@@ -16,6 +16,14 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
+# Optional zstd support — imported once at module load time
+try:
+    import zstd as _zstd  # type: ignore[import]
+    _HAS_ZSTD = True
+except ImportError:
+    _zstd = None     # type: ignore[assignment]
+    _HAS_ZSTD = False
+
 
 PRINTABLE = set(range(32, 127)) | {9, 10, 13}
 
@@ -90,9 +98,9 @@ def _infer_type(value: str) -> str | None:
         return "bundle_id"
     try:
         ts = int(value)
-        if _TS_S_MIN < ts < _TS_S_MAX:
+        if _TS_S_MIN <= ts <= _TS_S_MAX:
             return "unix_timestamp_s"
-        if _TS_MS_MIN < ts < _TS_MS_MAX:
+        if _TS_MS_MIN <= ts <= _TS_MS_MAX:
             return "unix_timestamp_ms"
     except (ValueError, TypeError):
         pass
@@ -127,10 +135,11 @@ def _protobuf_score(data: bytes) -> float:
             continue
         valid += 1
         i += 1
-        if wire_type == 0:      # varint
+        if wire_type == 0:      # varint — advance past continuation bytes + value byte
             while i < len(data) and (data[i] & 0x80):
                 i += 1
-            i += 1
+            if i < len(data):   # consume the final non-continuation byte
+                i += 1
         elif wire_type == 1:    # 64-bit
             i += 8
         elif wire_type == 2:    # length-delimited
@@ -230,11 +239,11 @@ def _try_decompress(data: bytes) -> tuple[bytes, str | None]:
             except Exception:
                 pass
     if data[:4] == b'\x28\xb5\x2f\xfd':
-        try:
-            import zstd  # type: ignore[import]
-            return zstd.decompress(data), "zstd"
-        except (ImportError, Exception):
-            pass
+        if _HAS_ZSTD:
+            try:
+                return _zstd.decompress(data), "zstd"
+            except Exception:
+                pass
     return data, None
 
 
@@ -389,6 +398,11 @@ class SchemaInferenceEngine:
 # SQLITE BLOB EXTRACTION  (from oracle_schema.py)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _q(identifier: str) -> str:
+    """Return a safely double-quoted SQLite identifier, escaping any embedded quotes."""
+    return '"' + identifier.replace('"', '""') + '"'
+
+
 def get_blob_tables(db_path: Path) -> dict[str, list[str]]:
     """
     Return {table_name: [blob_column_names]} for every table in db_path
@@ -403,7 +417,7 @@ def get_blob_tables(db_path: Path) -> dict[str, list[str]]:
     tables = [r[0] for r in cur.fetchall()]
     result: dict[str, list[str]] = {}
     for table in tables:
-        cur.execute(f'PRAGMA table_info("{table}")')
+        cur.execute(f"PRAGMA table_info({_q(table)})")
         cols      = cur.fetchall()
         blob_cols = [
             c[1] for c in cols
@@ -448,9 +462,9 @@ def extract_sqlite_blobs(
 
     for table, blob_cols in blob_tables.items():
         all_cols = [
-            c[1] for c in cur.execute(f'PRAGMA table_info("{table}")').fetchall()
+            c[1] for c in cur.execute(f"PRAGMA table_info({_q(table)})").fetchall()
         ]
-        for row in cur.execute(f'SELECT * FROM "{table}"').fetchall():
+        for row in cur.execute(f"SELECT * FROM {_q(table)}").fetchall():
             row_dict = dict(zip(all_cols, row))
             for col in blob_cols:
                 raw = row_dict.get(col)
